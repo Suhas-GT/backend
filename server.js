@@ -15,7 +15,7 @@ dotenv.config();
 const app = express();
 
 // CORS setup
-app.use(cors({ origin: "*", methods: ["GET", "POST"], allowedHeaders: ["Content-Type", "Authorization"] }));
+app.use(cors({ origin: "*", methods: ["GET", "POST", "PUT"], allowedHeaders: ["Content-Type", "Authorization"] }));
 app.use(express.json());
 
 // MongoDB Connection
@@ -28,6 +28,11 @@ mongoose.connect(process.env.MONGO_URI || "mongodb://localhost:27017/feeder-tran
     console.error("❌ MongoDB Connection Error:", err.message);
     process.exit(1);
   });
+
+// Import Mongoose Models
+const Driver = require("./models/Driver");
+const Feedback = require("./models/Feedback");
+const Notification = require("./models/Notification");
 
 // PostgreSQL Connection
 pool.query("SELECT NOW()", (err, res) => {
@@ -63,7 +68,6 @@ app.post("/api/create-order", async (req, res) => {
       });
     }
 
-    // Check for existing order with the same receipt to prevent duplicates
     const existingOrder = await pool.query(
       "SELECT order_id FROM bookings WHERE receipt = $1",
       [receipt]
@@ -75,7 +79,6 @@ app.post("/api/create-order", async (req, res) => {
       });
     }
 
-    // Create Razorpay Order
     const order = await razorpay.orders.create({
       amount,
       currency,
@@ -84,7 +87,6 @@ app.post("/api/create-order", async (req, res) => {
     });
     console.log("Order created:", JSON.stringify(order, null, 2));
 
-    // Create Razorpay Payment Link
     const paymentLink = await razorpay.paymentLink.create({
       amount,
       currency,
@@ -100,15 +102,15 @@ app.post("/api/create-order", async (req, res) => {
     });
     console.log("Payment link created:", JSON.stringify(paymentLink, null, 2));
 
-    // Store order in bookings table (pending status)
     const query = `
-      INSERT INTO bookings (order_id, receipt, from_city, to_city, seats, departure_time, total_fare, pickup_drop, status)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      INSERT INTO bookings (order_id, receipt, user_email, from_city, to_city, seats, departure_time, total_fare, pickup_drop, status, pickup_location, drop_location, created_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
       RETURNING *
     `;
     const values = [
       order.id,
       receipt,
+      notes.customer_email || "customer@example.com",
       notes.route?.split(" to ")[0] || "Unknown",
       notes.route?.split(" to ")[1] || "Unknown",
       notes.seats || "",
@@ -116,6 +118,8 @@ app.post("/api/create-order", async (req, res) => {
       parseFloat(notes.total_fare) || 0,
       notes.pickup_drop || "None",
       "pending",
+      notes.pickup_location || null,
+      notes.drop_location || null,
     ];
     const bookingResult = await pool.query(query, values);
     console.log("Booking stored (pending):", bookingResult.rows[0]);
@@ -145,7 +149,6 @@ app.get("/api/payment-callback", async (req, res) => {
   console.log("Payment callback received:", JSON.stringify(req.query, null, 2));
 
   try {
-    // Fetch payment details
     const payment = await razorpay.payments.fetch(razorpay_payment_id);
     console.log("Fetched payment details:", JSON.stringify(payment, null, 2));
     const order_id = payment.notes?.order_id || req.query.razorpay_order_id;
@@ -156,7 +159,6 @@ app.get("/api/payment-callback", async (req, res) => {
       throw new Error("Order ID not found");
     }
 
-    // Update booking status if payment is captured
     if (payment.status === "captured") {
       const query = `
         UPDATE bookings
@@ -171,7 +173,6 @@ app.get("/api/payment-callback", async (req, res) => {
       console.log("⚠ Payment not captured, status:", payment.status);
     }
 
-    // Redirect to app with payment details (no signature verification in test mode)
     const redirectUrl = `myapp://payment-callback?razorpay_payment_id=${razorpay_payment_id}&razorpay_order_id=${order_id}&status=${
       payment.status === "captured" ? "success" : "failed"
     }${payment.status !== "captured" ? "&message=Payment%20not%20captured" : ""}`;
@@ -190,7 +191,7 @@ app.get("/api/payment-callback", async (req, res) => {
   }
 });
 
-// Verify Payment API (kept for reference, not used in test mode)
+// Verify Payment API
 app.post("/api/verify-payment", async (req, res) => {
   try {
     let { order_id, payment_id, signature } = req.body;
@@ -203,7 +204,6 @@ app.post("/api/verify-payment", async (req, res) => {
       });
     }
 
-    // Fetch payment details
     const payment = await razorpay.payments.fetch(payment_id);
     console.log("Payment details:", JSON.stringify(payment, null, 2));
     order_id = payment.notes?.order_id || order_id;
@@ -216,7 +216,6 @@ app.post("/api/verify-payment", async (req, res) => {
       });
     }
 
-    // Check if booking already confirmed
     const existingBooking = await pool.query(
       "SELECT * FROM bookings WHERE order_id = $1 AND status = $2",
       [order_id, "confirmed"]
@@ -231,7 +230,6 @@ app.post("/api/verify-payment", async (req, res) => {
       });
     }
 
-    // Verify signature
     const generatedSignature = crypto
       .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
       .update(`${order_id}|${payment_id}`)
@@ -245,11 +243,10 @@ app.post("/api/verify-payment", async (req, res) => {
       });
     }
 
-    // Store or update booking details in PostgreSQL
     const { route, seats, departure_time, total_fare, pickup_drop } = payment.notes || {};
     const query = `
-      INSERT INTO bookings (order_id, payment_id, from_city, to_city, seats, departure_time, total_fare, pickup_drop, status)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      INSERT INTO bookings (order_id, payment_id, user_email, from_city, to_city, seats, departure_time, total_fare, pickup_drop, status, created_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
       ON CONFLICT (order_id) DO UPDATE
       SET payment_id = EXCLUDED.payment_id,
           status = EXCLUDED.status
@@ -258,6 +255,7 @@ app.post("/api/verify-payment", async (req, res) => {
     const values = [
       order_id,
       payment_id,
+      payment.email || "customer@example.com",
       route?.split(" to ")[0] || "Unknown",
       route?.split(" to ")[1] || "Unknown",
       seats || "",
@@ -306,7 +304,6 @@ app.post("/api/payment/webhook", express.json(), async (req, res) => {
       const booking_order_id = notes.order_id || order_id;
       console.log("Webhook order_id:", booking_order_id, "payment_id:", payment_id);
 
-      // Update booking status in database
       const query = `
         UPDATE bookings
         SET status = $1, payment_id = $2
@@ -324,6 +321,476 @@ app.post("/api/payment/webhook", express.json(), async (req, res) => {
   } catch (error) {
     console.error("❌ Webhook error:", error);
     res.status(500).json({ success: false, message: "Webhook processing failed" });
+  }
+});
+
+// Assign Driver API
+app.post("/api/assign-driver", async (req, res) => {
+  const { bookingId, city, serviceType } = req.body;
+  console.log("Assign driver request:", JSON.stringify({ bookingId, city, serviceType }, null, 2));
+
+  try {
+    if (!bookingId || !city || !serviceType) {
+      return res.status(400).json({
+        success: false,
+        message: "bookingId, city, and serviceType are required",
+      });
+    }
+
+    const bookingQuery = "SELECT * FROM bookings WHERE payment_id = $1 AND status = $2";
+    const bookingValues = [bookingId, "confirmed"];
+    const bookingResult = await pool.query(bookingQuery, bookingValues);
+    if (bookingResult.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: `No confirmed booking found for payment_id ${bookingId}`,
+      });
+    }
+
+    const booking = bookingResult.rows[0];
+    if (serviceType === "Pickup" && booking.pickup_driver_id) {
+      return res.status(400).json({
+        success: false,
+        message: "Pickup driver already assigned for this booking",
+      });
+    }
+    if (serviceType === "Drop" && booking.drop_driver_id) {
+      return res.status(400).json({
+        success: false,
+        message: "Drop driver already assigned for this booking",
+      });
+    }
+
+    const driver = await Driver.findOneAndUpdate(
+      { city, serviceType: { $in: [serviceType, "Both"] }, available: true, currentBookingId: null },
+      {
+        available: false,
+        currentBookingId: bookingId,
+        passengerInfo: {
+          name: booking.customer_name || "Unknown",
+          email: booking.user_email,
+          contact: booking.customer_contact || "Not Provided",
+          pickupLocation: booking.pickup_location,
+          dropLocation: booking.drop_location,
+          fromCity: booking.from_city,
+          toCity: booking.to_city,
+          seats: booking.seats,
+          departureTime: booking.departure_time,
+        },
+      },
+      { new: true }
+    );
+
+    if (!driver) {
+      return res.status(404).json({
+        success: false,
+        message: `No available drivers found in ${city} for ${serviceType} service`,
+      });
+    }
+
+    let updateQuery, updateValues;
+    if (serviceType === "Pickup") {
+      updateQuery = `
+        UPDATE bookings
+        SET pickup_driver_id = $1
+        WHERE payment_id = $2
+        RETURNING *
+      `;
+      updateValues = [driver._id.toString(), bookingId];
+    } else if (serviceType === "Drop") {
+      updateQuery = `
+        UPDATE bookings
+        SET drop_driver_id = $1
+        WHERE payment_id = $2
+        RETURNING *
+      `;
+      updateValues = [driver._id.toString(), bookingId];
+    }
+
+    const updateResult = await pool.query(updateQuery, updateValues);
+    console.log("Booking updated with driver:", updateResult.rows[0]);
+
+    res.json({
+      success: true,
+      driver: {
+        _id: driver._id,
+        name: driver.name,
+        email: driver.email,
+        city: driver.city,
+        serviceType: driver.serviceType,
+        mobileNumber: driver.mobileNumber,
+        vehicleNo: driver.vehicleNo,
+        passengerInfo: driver.passengerInfo,
+      },
+    });
+  } catch (error) {
+    console.error("❌ Error assigning driver:", error.message, error.stack);
+    res.status(500).json({
+      success: false,
+      message: "Server error while assigning driver",
+      error: error.message,
+    });
+  }
+});
+
+// Fetch Bookings
+app.get("/api/bookings/:email", async (req, res) => {
+  const { email } = req.params;
+
+  try {
+    const query = `
+      SELECT payment_id, user_email, from_city, to_city, pickup_drop, created_at, pickup_driver_id, drop_driver_id, status
+      FROM bookings
+      WHERE user_email = $1
+      ORDER BY created_at DESC
+    `;
+    const values = [email];
+    const result = await pool.query(query, values);
+
+    const bookings = result.rows;
+
+    for (let booking of bookings) {
+      if (booking.pickup_driver_id) {
+        const pickupDriver = await Driver.findById(booking.pickup_driver_id);
+        booking.pickupDriver = pickupDriver ? {
+          _id: pickupDriver._id,
+          name: pickupDriver.name,
+          email: pickupDriver.email,
+          city: pickupDriver.city,
+          serviceType: pickupDriver.serviceType,
+          mobileNumber: pickupDriver.mobileNumber,
+          vehicleNo: pickupDriver.vehicleNo,
+        } : null;
+      }
+      if (booking.drop_driver_id) {
+        const dropDriver = await Driver.findById(booking.drop_driver_id);
+        booking.dropDriver = dropDriver ? {
+          _id: dropDriver._id,
+          name: dropDriver.name,
+          email: dropDriver.email,
+          city: dropDriver.city,
+          serviceType: dropDriver.serviceType,
+          mobileNumber: dropDriver.mobileNumber,
+          vehicleNo: dropDriver.vehicleNo,
+        } : null;
+      }
+    }
+
+    res.json({
+      success: true,
+      bookings,
+    });
+  } catch (error) {
+    console.error("❌ Error fetching bookings:", error.message, error.stack);
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch bookings",
+      error: error.message,
+    });
+  }
+});
+
+// Fetch Driver Scheduled Trips and Trip History
+app.get("/api/driver/:email", async (req, res) => {
+  const { email } = req.params;
+
+  try {
+    // Ensure case-insensitive email search
+    const driver = await Driver.findOne({ email: { $regex: new RegExp(`^${email}$`, 'i') } });
+    if (!driver) {
+      return res.status(404).json({
+        success: false,
+        message: "Driver not found",
+      });
+    }
+
+    const scheduledTrips = [];
+    const tripHistory = [];
+
+    // Fetch scheduled trips (currentBookingId is not null)
+    if (driver.currentBookingId) {
+      const bookingQuery = "SELECT * FROM bookings WHERE payment_id = $1 AND status != $2";
+      const bookingValues = [driver.currentBookingId, "completed"];
+      const bookingResult = await pool.query(bookingQuery, bookingValues);
+      if (bookingResult.rows.length > 0) {
+        const booking = bookingResult.rows[0];
+        scheduledTrips.push({
+          bookingId: driver.currentBookingId,
+          passengerInfo: driver.passengerInfo,
+          fromCity: booking.from_city,
+          toCity: booking.to_city,
+          status: booking.status,
+        });
+      }
+    }
+
+    // Fetch trip history (completed trips where this driver was assigned)
+    const historyQuery = `
+      SELECT * FROM bookings
+      WHERE (pickup_driver_id = $1 OR drop_driver_id = $1) AND status = $2
+      ORDER BY created_at DESC
+    `;
+    const historyValues = [driver._id.toString(), "completed"];
+    const historyResult = await pool.query(historyQuery, historyValues);
+    tripHistory.push(...historyResult.rows);
+
+    res.json({
+      success: true,
+      driver: {
+        _id: driver._id,
+        name: driver.name,
+        email: driver.email,
+        city: driver.city,
+        serviceType: driver.serviceType,
+        mobileNumber: driver.mobileNumber,
+        vehicleNo: driver.vehicleNo,
+        scheduledTrips,
+        tripHistory,
+      },
+    });
+  } catch (error) {
+    console.error("❌ Error fetching driver data:", error.message, error.stack);
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch driver data",
+      error: error.message,
+    });
+  }
+});
+
+// Update Driver Profile API
+app.put("/api/driver/update", async (req, res) => {
+  const { email, city, serviceType } = req.body;
+
+  try {
+    if (!email || !city || !serviceType) {
+      return res.status(400).json({
+        success: false,
+        message: "email, city, and serviceType are required",
+      });
+    }
+
+    const driver = await Driver.findOneAndUpdate(
+      { email: { $regex: new RegExp(`^${email}$`, 'i') } },
+      { city, serviceType },
+      { new: true }
+    );
+
+    if (!driver) {
+      return res.status(404).json({
+        success: false,
+        message: "Driver not found",
+      });
+    }
+
+    res.json({
+      success: true,
+      driver: {
+        _id: driver._id,
+        name: driver.name,
+        email: driver.email,
+        city: driver.city,
+        serviceType: driver.serviceType,
+        mobileNumber: driver.mobileNumber,
+        vehicleNo: driver.vehicleNo,
+      },
+    });
+  } catch (error) {
+    console.error("❌ Error updating driver profile:", error.message, error.stack);
+    res.status(500).json({
+      success: false,
+      message: "Failed to update driver profile",
+      error: error.message,
+    });
+  }
+});
+
+// Create Notification API
+app.post("/api/notify-passenger", async (req, res) => {
+  const { driverId, bookingId, message } = req.body;
+
+  try {
+    if (!driverId || !bookingId || !message) {
+      return res.status(400).json({
+        success: false,
+        message: "driverId, bookingId, and message are required",
+      });
+    }
+
+    const driver = await Driver.findById(driverId);
+    if (!driver || driver.currentBookingId !== bookingId) {
+      return res.status(404).json({
+        success: false,
+        message: "Driver or booking not found",
+      });
+    }
+
+    const bookingQuery = "SELECT * FROM bookings WHERE payment_id = $1";
+    const bookingValues = [bookingId];
+    const bookingResult = await pool.query(bookingQuery, bookingValues);
+    if (bookingResult.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    const booking = bookingResult.rows[0];
+    const passengerEmail = booking.user_email;
+
+    const notification = new Notification({
+      recipientEmail: passengerEmail,
+      message,
+      bookingId,
+      driverId,
+    });
+
+    await notification.save();
+    console.log("Notification created:", notification);
+
+    res.json({
+      success: true,
+      message: "Notification sent to passenger",
+    });
+  } catch (error) {
+    console.error("❌ Error sending notification:", error.message, error.stack);
+    res.status(500).json({
+      success: false,
+      message: "Failed to send notification",
+      error: error.message,
+    });
+  }
+});
+
+// Fetch Notifications API
+app.get("/api/notifications/:email", async (req, res) => {
+  const { email } = req.params;
+
+  try {
+    const notifications = await Notification.find({ recipientEmail: email })
+      .sort({ createdAt: -1 })
+      .limit(50);
+
+    res.json({
+      success: true,
+      notifications,
+    });
+  } catch (error) {
+    console.error("❌ Error fetching notifications:", error.message, error.stack);
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch notifications",
+      error: error.message,
+    });
+  }
+});
+
+// Finish Trip API
+app.post("/api/finish-trip", async (req, res) => {
+  const { driverId, bookingId, serviceType } = req.body;
+
+  try {
+    if (!driverId || !bookingId || !serviceType) {
+      return res.status(400).json({
+        success: false,
+        message: "driverId, bookingId, and serviceType are required",
+      });
+    }
+
+    const driver = await Driver.findById(driverId);
+    if (!driver || driver.currentBookingId !== bookingId) {
+      return res.status(404).json({
+        success: false,
+        message: "Driver or booking not found",
+      });
+    }
+
+    const bookingQuery = "SELECT * FROM bookings WHERE payment_id = $1";
+    const bookingValues = [bookingId];
+    const bookingResult = await pool.query(bookingQuery, bookingValues);
+    if (bookingResult.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    const booking = bookingResult.rows[0];
+
+    await Driver.findByIdAndUpdate(driverId, {
+      available: true,
+      currentBookingId: null,
+      passengerInfo: null,
+    });
+
+    let updateQuery, updateValues;
+    if (serviceType === "Pickup") {
+      updateQuery = `
+        UPDATE bookings
+        SET pickup_driver_id = NULL, status = $1
+        WHERE payment_id = $2
+        RETURNING *
+      `;
+      updateValues = ["completed", bookingId];
+    } else if (serviceType === "Drop") {
+      updateQuery = `
+        UPDATE bookings
+        SET drop_driver_id = NULL, status = $1
+        WHERE payment_id = $2
+        RETURNING *
+      `;
+      updateValues = ["completed", bookingId];
+    }
+
+    const updateResult = await pool.query(updateQuery, updateValues);
+    console.log("Booking updated after trip finished:", updateResult.rows[0]);
+
+    res.json({
+      success: true,
+      message: "Trip finished successfully",
+    });
+  } catch (error) {
+    console.error("❌ Error finishing trip:", error.message, error.stack);
+    res.status(500).json({
+      success: false,
+      message: "Failed to finish trip",
+      error: error.message,
+    });
+  }
+});
+
+// Feedback
+app.post("/api/feedback", async (req, res) => {
+  const { userId, userName, email, feedback } = req.body;
+
+  try {
+    if (!userId || !userName || !email || !feedback) {
+      return res.status(400).json({
+        success: false,
+        message: "userId, userName, email, and feedback are required",
+      });
+    }
+
+    const feedbackEntry = new Feedback({
+      userId,
+      userName,
+      email,
+      feedback,
+    });
+
+    const savedFeedback = await feedbackEntry.save();
+    res.status(201).json({
+      success: true,
+      message: "Feedback submitted successfully",
+      feedbackId: savedFeedback._id,
+    });
+  } catch (error) {
+    console.error("❌ Error submitting feedback:", error.message, error.stack);
+    res.status(500).json({
+      success: false,
+      message: "Failed to submit feedback",
+      error: error.message,
+    });
   }
 });
 

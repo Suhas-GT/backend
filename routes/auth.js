@@ -1,133 +1,204 @@
-const express = require('express');
-const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
-const Driver = require('../models/Driver');
-const Passenger = require('../models/Passenger');
-const Admin = require('../models/Admin');
-
+const express = require("express");
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
+const Driver = require("../models/Driver");
+const Passenger = require("../models/Passenger");
+const Admin = require("../models/Admin");
 const router = express.Router();
 
-
-
-// Logout Route (optional, mainly clears tokens if stored in a database or blacklist)
-// Logout Route
-router.post('/logout', async (req, res) => {
-  try {
-    // You can implement token revocation logic here if needed
-    res.status(200).json({ message: 'Logged out successfully' });
-  } catch (error) {
-    console.error('Error during logout:', error);
-    res.status(500).json({ error: 'Logout failed' });
-  }
-});
-
-
-module.exports = router;
-
-
-
-
 // Register Route
-router.post('/register', async (req, res) => {
-  const { name, email, password, userType } = req.body;
-
-  console.log('Register request received:', req.body);
+router.post("/register", async (req, res) => {
+  const { name, email, password, userType, city, serviceType, mobileNumber, vehicleNo } = req.body;
+  console.log("Register request:", JSON.stringify(req.body, null, 2));
 
   try {
-    // Determine which user model to use based on userType
-    let UserModel;
-    if (userType === 'Driver') {
-      UserModel = Driver;
-    } else if (userType === 'Passenger') {
-      UserModel = Passenger;
-    } else if (userType === 'Admin') {
-      UserModel = Admin;
+    // Validate required fields for all user types
+    if (!name || !email || !password || !userType) {
+      return res.status(400).json({ success: false, message: "Name, email, password, and user type are required" });
+    }
+
+    // Validate mobileNumber for Driver and Passenger
+    if (userType === "Driver" || userType === "Passenger") {
+      if (!mobileNumber) {
+        return res.status(400).json({ success: false, message: "Mobile number is required" });
+      }
+      // Validate mobile number format (10 digits)
+      const mobileRegex = /^\d{10}$/;
+      if (!mobileRegex.test(mobileNumber)) {
+        return res.status(400).json({ success: false, message: "Please provide a valid 10-digit mobile number" });
+      }
+    }
+
+    let user;
+    if (userType === "Driver") {
+      // Validate driver-specific fields
+      if (!city || !serviceType || !vehicleNo) {
+        return res.status(400).json({ success: false, message: "City, service type, and vehicle number are required for drivers" });
+      }
+
+      const existingDriver = await Driver.findOne({ email });
+      if (existingDriver) {
+        return res.status(400).json({ success: false, message: "Driver with this email already exists" });
+      }
+
+      const hashedPassword = await bcrypt.hash(password, 10);
+      user = new Driver({
+        name,
+        email,
+        password: hashedPassword,
+        userType,
+        city,
+        serviceType,
+        mobileNumber,
+        vehicleNo,
+      });
+    } else if (userType === "Passenger") {
+      const existingPassenger = await Passenger.findOne({ email });
+      if (existingPassenger) {
+        return res.status(400).json({ success: false, message: "Passenger with this email already exists" });
+      }
+
+      const hashedPassword = await bcrypt.hash(password, 10);
+      user = new Passenger({
+        name,
+        email,
+        password: hashedPassword,
+        userType,
+        mobileNumber, // Now required for passengers
+      });
+    } else if (userType === "Admin") {
+      const existingAdmin = await Admin.findOne({ email });
+      if (existingAdmin) {
+        return res.status(400).json({ success: false, message: "Admin with this email already exists" });
+      }
+
+      const hashedPassword = await bcrypt.hash(password, 10);
+      user = new Admin({
+        name,
+        email,
+        password: hashedPassword,
+        userType,
+      });
     } else {
-      console.log('Invalid user type.');
-      return res.status(400).json({ error: 'Invalid user type.' });
+      return res.status(400).json({ success: false, message: "Invalid user type" });
     }
 
-    // Check if the user already exists
-    const existingUser = await UserModel.findOne({ email });
-    if (existingUser) {
-      console.log('User already exists:', email);
-      return res.status(400).json({ error: 'User already exists.' });
-    }
+    await user.save();
+    console.log(`${userType} registered:`, user);
 
-    // Hash the password
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(password, salt);
+    // Generate JWT token
+    const token = jwt.sign(
+      { id: user._id, userType },
+      process.env.JWT_SECRET || "your_jwt_secret", // Use environment variable in production
+      { expiresIn: "1h" }
+    );
 
-    // Create a new user
-    const newUser = new UserModel({
-      name,
-      email,
-      password: hashedPassword,
+    // Return user data without password
+    const userData = user.toObject();
+    delete userData.password;
+
+    res.status(201).json({
+      success: true,
+      message: `${userType} registered successfully`,
+      token,
+      user: userData,
     });
-
-    await newUser.save();
-
-    console.log('User registered successfully');
-    res.status(201).json({ message: 'User registered successfully.' });
   } catch (error) {
-    console.error('Error during registration:', error);
-    res.status(500).json({ error: 'Error registering user.' });
+    console.error("❌ Registration error:", error.message, error.stack);
+    res.status(500).json({
+      success: false,
+      message: error.message || "Registration failed",
+    });
   }
 });
-
 
 // Login Route
-router.post('/login', async (req, res) => {
-  const { email, password, userType } = req.body;  // Removed name as it’s not needed for login
+router.post("/login", async (req, res) => {
+  // Check if req.body exists
+  if (!req.body) {
+    console.error("❌ Login error: Request body is missing");
+    return res.status(400).json({
+      success: false,
+      message: "Request body is missing",
+    });
+  }
 
-  console.log('Received login data:', req.body);
+  const { email, password, userType } = req.body;
+  console.log("Login request:", JSON.stringify(req.body, null, 2)); // Log the entire body for debugging
 
   try {
-    let UserModel;
+    if (!email || !password || !userType) {
+      return res.status(400).json({
+        success: false,
+        message: "Email, password, and user type are required",
+      });
+    }
 
-    // Determine which user model to use based on userType
-    if (userType === 'Driver') {
-      UserModel = Driver;
-    } else if (userType === 'Passenger') {
-      UserModel = Passenger;
-    } else if (userType === 'Admin') {
-      UserModel = Admin;
+    let user;
+    if (userType === "Driver") {
+      user = await Driver.findOne({ email });
+    } else if (userType === "Passenger") {
+      user = await Passenger.findOne({ email });
+    } else if (userType === "Admin") {
+      user = await Admin.findOne({ email });
     } else {
-      return res.status(400).json({ error: 'Invalid user type.' });
+      return res.status(400).json({
+        success: false,
+        message: "Invalid user type",
+      });
     }
 
-    // Find user by email
-    const user = await UserModel.findOne({ email });
     if (!user) {
-      console.log('User does not exist for:', userType);
-      return res.status(400).json({ error: 'User does not exist.' });
+      return res.status(401).json({
+        success: false,
+        message: "Invalid credentials: User not found",
+      });
     }
 
-    // Check password
+    console.log("User found:", JSON.stringify(user, null, 2)); // Log user before password comparison
+
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) {
-      console.log('Password mismatch for:', email);
-      return res.status(400).json({ error: 'Invalid credentials.' });
+      return res.status(401).json({
+        success: false,
+        message: "Invalid credentials: Incorrect password",
+      });
     }
 
     // Generate JWT token
     const token = jwt.sign(
       { id: user._id, userType },
-      process.env.JWT_SECRET,
-      { expiresIn: '1h' }
+      process.env.JWT_SECRET || "your_jwt_secret",
+      { expiresIn: "1h" }
     );
 
-    console.log('Login successful for:', email);
-    res.status(200).json({
-      message: 'Login successful.',
+    // Return user data without password
+    const userData = user.toObject();
+    delete userData.password;
+    console.log("Login response user data:", JSON.stringify(userData, null, 2)); // Log user data
+
+    res.json({
+      success: true,
+      message: `${userType} logged in successfully`,
       token,
-      user: { name: user.name, email: user.email, userType },
+      user: userData,
     });
   } catch (error) {
-    console.error('Error during login:', error);
-    res.status(500).json({ error: 'Error logging in user.' });
+    console.error("❌ Login error:", error.message, error.stack);
+    res.status(500).json({
+      success: false,
+      message: error.message || "Login failed",
+    });
   }
 });
 
+// Logout Route (Placeholder)
+router.post("/logout", (req, res) => {
+  console.log("Logout request received");
+  res.json({
+    success: true,
+    message: "Logout successful",
+  });
+});
 
 module.exports = router;
