@@ -97,20 +97,24 @@ app.post("/api/create-order", async (req, res) => {
       customer: {
         name: notes.customer_name || "Customer Name",
         email: notes.customer_email || "customer@example.com",
-        contact: notes.customer_contact || "+919876543210",
+        contact: notes.customer_contact || "Not Provided",
       },
     });
     console.log("Payment link created:", JSON.stringify(paymentLink, null, 2));
 
     const query = `
-      INSERT INTO bookings (order_id, receipt, user_email, from_city, to_city, seats, departure_time, total_fare, pickup_drop, status, pickup_location, drop_location, created_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+      INSERT INTO bookings (
+        order_id, receipt, user_email, customer_contact, from_city, to_city, seats,
+        departure_time, total_fare, pickup_drop, status, pickup_location, drop_location, created_at
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
       RETURNING *
     `;
     const values = [
       order.id,
       receipt,
       notes.customer_email || "customer@example.com",
+      notes.customer_contact || "Not Provided",
       notes.route?.split(" to ")[0] || "Unknown",
       notes.route?.split(" to ")[1] || "Unknown",
       notes.seats || "",
@@ -331,34 +335,50 @@ app.post("/api/assign-driver", async (req, res) => {
 
   try {
     if (!bookingId || !city || !serviceType) {
-      return res.status(400).json({
-        success: false,
-        message: "bookingId, city, and serviceType are required",
-      });
+      return res.status(400).json({ success: false, message: "bookingId, city, and serviceType are required" });
     }
 
     const bookingQuery = "SELECT * FROM bookings WHERE payment_id = $1 AND status = $2";
     const bookingValues = [bookingId, "confirmed"];
     const bookingResult = await pool.query(bookingQuery, bookingValues);
     if (bookingResult.rows.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: `No confirmed booking found for payment_id ${bookingId}`,
-      });
+      return res.status(404).json({ success: false, message: `No confirmed booking found for payment_id ${bookingId}` });
     }
 
     const booking = bookingResult.rows[0];
     if (serviceType === "Pickup" && booking.pickup_driver_id) {
-      return res.status(400).json({
-        success: false,
-        message: "Pickup driver already assigned for this booking",
-      });
+      return res.status(400).json({ success: false, message: "Pickup driver already assigned" });
     }
     if (serviceType === "Drop" && booking.drop_driver_id) {
-      return res.status(400).json({
-        success: false,
-        message: "Drop driver already assigned for this booking",
-      });
+      return res.status(400).json({ success: false, message: "Drop driver already assigned" });
+    }
+
+    // Format pickup_location and drop_location as strings (handle JSONB objects)
+    let pickupLocationStr = "Not Specified";
+    let dropLocationStr = "Not Specified";
+
+    if (booking.pickup_location) {
+      try {
+        const pickup = booking.pickup_location; // JSONB returns object
+        pickupLocationStr = pickup.name 
+          ? `${pickup.name} (Lat: ${pickup.latitude}, Lng: ${pickup.longitude})`
+          : `Lat: ${pickup.latitude}, Lng: ${pickup.longitude}`;
+      } catch (e) {
+        console.error("Error formatting pickup_location:", e.message);
+        pickupLocationStr = JSON.stringify(booking.pickup_location); // Fallback
+      }
+    }
+
+    if (booking.drop_location) {
+      try {
+        const drop = booking.drop_location; // JSONB returns object
+        dropLocationStr = drop.name 
+          ? `${drop.name} (Lat: ${drop.latitude}, Lng: ${drop.longitude})`
+          : `Lat: ${drop.latitude}, Lng: ${drop.longitude}`;
+      } catch (e) {
+        console.error("Error formatting drop_location:", e.message);
+        dropLocationStr = JSON.stringify(booking.drop_location); // Fallback
+      }
     }
 
     const driver = await Driver.findOneAndUpdate(
@@ -367,11 +387,11 @@ app.post("/api/assign-driver", async (req, res) => {
         available: false,
         currentBookingId: bookingId,
         passengerInfo: {
-          name: booking.customer_name || "Unknown",
+          name: booking.user_email.split('@')[0] || "Passenger",
           email: booking.user_email,
           contact: booking.customer_contact || "Not Provided",
-          pickupLocation: booking.pickup_location,
-          dropLocation: booking.drop_location,
+          pickupLocation: pickupLocationStr,
+          dropLocation: dropLocationStr,
           fromCity: booking.from_city,
           toCity: booking.to_city,
           seats: booking.seats,
@@ -382,28 +402,15 @@ app.post("/api/assign-driver", async (req, res) => {
     );
 
     if (!driver) {
-      return res.status(404).json({
-        success: false,
-        message: `No available drivers found in ${city} for ${serviceType} service`,
-      });
+      return res.status(404).json({ success: false, message: `No available drivers in ${city} for ${serviceType}` });
     }
 
     let updateQuery, updateValues;
     if (serviceType === "Pickup") {
-      updateQuery = `
-        UPDATE bookings
-        SET pickup_driver_id = $1
-        WHERE payment_id = $2
-        RETURNING *
-      `;
+      updateQuery = `UPDATE bookings SET pickup_driver_id = $1 WHERE payment_id = $2 RETURNING *`;
       updateValues = [driver._id.toString(), bookingId];
     } else if (serviceType === "Drop") {
-      updateQuery = `
-        UPDATE bookings
-        SET drop_driver_id = $1
-        WHERE payment_id = $2
-        RETURNING *
-      `;
+      updateQuery = `UPDATE bookings SET drop_driver_id = $1 WHERE payment_id = $2 RETURNING *`;
       updateValues = [driver._id.toString(), bookingId];
     }
 
@@ -425,11 +432,7 @@ app.post("/api/assign-driver", async (req, res) => {
     });
   } catch (error) {
     console.error("❌ Error assigning driver:", error.message, error.stack);
-    res.status(500).json({
-      success: false,
-      message: "Server error while assigning driver",
-      error: error.message,
-    });
+    res.status(500).json({ success: false, message: "Server error while assigning driver", error: error.message });
   }
 });
 
@@ -496,16 +499,27 @@ app.get("/api/driver/:email", async (req, res) => {
 
   try {
     // Ensure case-insensitive email search
-    const driver = await Driver.findOne({ email: { $regex: new RegExp(`^${email}$`, 'i') } });
+    const driver = await Driver.findOne({ email: { $regex: new RegExp(`^${email}$`, 'i') } })
+      .select("name email city serviceType available currentBookingId mobileNumber vehicleNo passengerInfo scheduledTrips tripHistory")
+      .lean(); // Use .lean() for plain JS object
+
     if (!driver) {
+      console.log("Driver not found for email:", email);
       return res.status(404).json({
         success: false,
         message: "Driver not found",
       });
     }
 
+    // Log driver data before processing
+    console.log("Driver data fetched from MongoDB:", {
+      email,
+      tripHistoryLength: driver.tripHistory?.length || 0,
+      tripHistory: driver.tripHistory || [],
+      scheduledTripsLength: driver.scheduledTrips?.length || 0,
+    });
+
     const scheduledTrips = [];
-    const tripHistory = [];
 
     // Fetch scheduled trips (currentBookingId is not null)
     if (driver.currentBookingId) {
@@ -524,15 +538,21 @@ app.get("/api/driver/:email", async (req, res) => {
       }
     }
 
-    // Fetch trip history (completed trips where this driver was assigned)
-    const historyQuery = `
-      SELECT * FROM bookings
-      WHERE (pickup_driver_id = $1 OR drop_driver_id = $1) AND status = $2
-      ORDER BY created_at DESC
-    `;
-    const historyValues = [driver._id.toString(), "completed"];
-    const historyResult = await pool.query(historyQuery, historyValues);
-    tripHistory.push(...historyResult.rows);
+    // Use MongoDB tripHistory directly
+    const tripHistory = driver.tripHistory || [];
+
+    // Set cache-control headers to prevent caching
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
+    // Log final response data
+    console.log("Driver data sent:", {
+      email,
+      tripHistoryLength: tripHistory.length,
+      tripHistory,
+      scheduledTripsLength: scheduledTrips.length,
+    });
 
     res.json({
       success: true,
@@ -643,6 +663,9 @@ app.post("/api/notify-passenger", async (req, res) => {
       message,
       bookingId,
       driverId,
+      driverName: driver.name,
+      driverContact: driver.mobileNumber,
+      driverCity: driver.city,
     });
 
     await notification.save();
@@ -669,7 +692,7 @@ app.get("/api/notifications/:email", async (req, res) => {
   try {
     const notifications = await Notification.find({ recipientEmail: email })
       .sort({ createdAt: -1 })
-      .limit(50);
+      .limit(10);
 
     res.json({
       success: true,
@@ -717,37 +740,121 @@ app.post("/api/finish-trip", async (req, res) => {
 
     const booking = bookingResult.rows[0];
 
-    await Driver.findByIdAndUpdate(driverId, {
-      available: true,
-      currentBookingId: null,
-      passengerInfo: null,
-    });
+    if (booking.status !== "confirmed") {
+      return res.status(400).json({
+        success: false,
+        message: "Booking is not in confirmed status",
+      });
+    }
+
+    const requiresPickup = booking.pickup_drop === "Both" || booking.pickup_drop === "Pickup";
+    const requiresDrop = booking.pickup_drop === "Both" || booking.pickup_drop === "Drop";
+    console.log("Booking pickup_drop:", booking.pickup_drop, "Requires:", { pickup: requiresPickup, drop: requiresDrop });
+
+    if (serviceType === "Pickup" && booking.pickup_driver_id !== driver._id.toString()) {
+      return res.status(400).json({
+        success: false,
+        message: "Driver not assigned as pickup driver",
+      });
+    } else if (serviceType === "Drop" && booking.drop_driver_id !== driver._id.toString()) {
+      return res.status(400).json({
+        success: false,
+        message: "Driver not assigned as drop driver",
+      });
+    }
 
     let updateQuery, updateValues;
     if (serviceType === "Pickup") {
       updateQuery = `
         UPDATE bookings
-        SET pickup_driver_id = NULL, status = $1
-        WHERE payment_id = $2
+        SET pickup_driver_id = NULL
+        WHERE payment_id = $1
         RETURNING *
       `;
-      updateValues = ["completed", bookingId];
+      updateValues = [bookingId];
     } else if (serviceType === "Drop") {
       updateQuery = `
         UPDATE bookings
-        SET drop_driver_id = NULL, status = $1
-        WHERE payment_id = $2
+        SET drop_driver_id = NULL
+        WHERE payment_id = $1
         RETURNING *
       `;
-      updateValues = ["completed", bookingId];
+      updateValues = [bookingId];
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid serviceType",
+      });
     }
 
     const updateResult = await pool.query(updateQuery, updateValues);
-    console.log("Booking updated after trip finished:", updateResult.rows[0]);
+    const updatedBooking = updateResult.rows[0];
+    console.log("Booking updated after driver ID cleared:", updatedBooking);
+
+    // Add trip to driver's tripHistory
+    const tripDetails = {
+      bookingId: bookingId,
+      fromCity: booking.from_city || "Unknown",
+      toCity: booking.to_city || "Unknown",
+      seats: booking.seats || "N/A",
+      departureTime: booking.departure_time || "N/A",
+      pickupLocation: booking.pickup_location ? JSON.stringify(booking.pickup_location) : "N/A",
+      dropLocation: booking.drop_location ? JSON.stringify(booking.drop_location) : "N/A",
+      passengerName: driver.passengerInfo?.name || "N/A",
+      passengerEmail: driver.passengerInfo?.email || booking.user_email || "N/A",
+      passengerContact: driver.passengerInfo?.contact || booking.customer_contact || "N/A",
+      completedAt: new Date(),
+      serviceType: serviceType,
+    };
+
+    const driverUpdate = await Driver.findByIdAndUpdate(
+      driverId,
+      {
+        $push: { tripHistory: tripDetails },
+        $set: { available: true, currentBookingId: null, passengerInfo: null },
+      },
+      { new: true, runValidators: true }
+    );
+
+    if (!driverUpdate) {
+      throw new Error("Failed to update driver tripHistory");
+    }
+
+    console.log("Updated driver document:", {
+      driverId: driverId,
+      tripHistoryLength: driverUpdate.tripHistory.length,
+      addedTrip: tripDetails,
+    });
+
+    if (requiresPickup && requiresDrop) {
+      if (!updatedBooking.pickup_driver_id && !updatedBooking.drop_driver_id) {
+        const statusQuery = `
+            UPDATE bookings
+            SET status = 'completed'
+            WHERE payment_id = $1
+            RETURNING *
+          `;
+        const statusValues = [bookingId];
+        const statusResult = await pool.query(statusQuery, statusValues);
+        console.log("Booking status updated to completed:", statusResult.rows[0]);
+      } else {
+        console.log("Trip still pending: waiting for other driver to finish");
+      }
+    } else {
+      const statusQuery = `
+          UPDATE bookings
+          SET status = 'completed'
+          WHERE payment_id = $1
+          RETURNING *
+        `;
+        const statusValues = [bookingId];
+        const statusResult = await pool.query(statusQuery, statusValues);
+        console.log("Booking status updated to completed:", statusResult.rows[0]);
+      }
 
     res.json({
       success: true,
-      message: "Trip finished successfully",
+      message: "Trip completed successfully",
     });
   } catch (error) {
     console.error("❌ Error finishing trip:", error.message, error.stack);

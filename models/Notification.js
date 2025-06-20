@@ -21,6 +21,9 @@ const notificationSchema = new mongoose.Schema({
     type: Date,
     default: Date.now,
   },
+  driverName: { type: String, required: true },
+  driverContact: { type: String, required: true },
+  driverCity: { type: String, required: true },
 });
 
 module.exports = mongoose.model('Notification', notificationSchema);
