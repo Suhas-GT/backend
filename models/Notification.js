@@ -24,6 +24,7 @@ const notificationSchema = new mongoose.Schema({
   driverName: { type: String, required: true },
   driverContact: { type: String, required: true },
   driverCity: { type: String, required: true },
+  action: { type: String, default: null }, // New optional field
 });
 
 module.exports = mongoose.model('Notification', notificationSchema);

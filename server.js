@@ -33,6 +33,7 @@ mongoose.connect(process.env.MONGO_URI || "mongodb://localhost:27017/feeder-tran
 const Driver = require("./models/Driver");
 const Feedback = require("./models/Feedback");
 const Notification = require("./models/Notification");
+const Rating = require("./models/Rating");
 
 // PostgreSQL Connection
 pool.query("SELECT NOW()", (err, res) => {
@@ -418,18 +419,20 @@ app.post("/api/assign-driver", async (req, res) => {
     console.log("Booking updated with driver:", updateResult.rows[0]);
 
     res.json({
-      success: true,
-      driver: {
-        _id: driver._id,
-        name: driver.name,
-        email: driver.email,
-        city: driver.city,
-        serviceType: driver.serviceType,
-        mobileNumber: driver.mobileNumber,
-        vehicleNo: driver.vehicleNo,
-        passengerInfo: driver.passengerInfo,
-      },
-    });
+  success: true,
+  driver: {
+    _id: driver._id,
+    name: driver.name,
+    email: driver.email,
+    city: driver.city,
+    serviceType: driver.serviceType,
+    mobileNumber: driver.mobileNumber,
+    vehicleNo: driver.vehicleNo,
+    passengerInfo: driver.passengerInfo,
+    averageRating: driver.averageRating || 5, // Include rating
+    ratingCount: driver.ratingCount || 0,    // Include rating count
+  },
+});
   } catch (error) {
     console.error("❌ Error assigning driver:", error.message, error.stack);
     res.status(500).json({ success: false, message: "Server error while assigning driver", error: error.message });
@@ -463,6 +466,8 @@ app.get("/api/bookings/:email", async (req, res) => {
           serviceType: pickupDriver.serviceType,
           mobileNumber: pickupDriver.mobileNumber,
           vehicleNo: pickupDriver.vehicleNo,
+          averageRating: pickupDriver.averageRating || 5,
+          ratingCount: pickupDriver.ratingCount || 0,
         } : null;
       }
       if (booking.drop_driver_id) {
@@ -475,6 +480,8 @@ app.get("/api/bookings/:email", async (req, res) => {
           serviceType: dropDriver.serviceType,
           mobileNumber: dropDriver.mobileNumber,
           vehicleNo: dropDriver.vehicleNo,
+          averageRating: dropDriver.averageRating || 5,
+          ratingCount: dropDriver.ratingCount || 0,
         } : null;
       }
     }
@@ -493,15 +500,100 @@ app.get("/api/bookings/:email", async (req, res) => {
   }
 });
 
+// New POST /api/bookings endpoint
+// app.post('/api/bookings', async (req, res) => {
+//   const { user_email, from_city, to_city, seats, pickup_drop, pickup_location, drop_location, departure_time } = req.body;
+
+//   try {
+//     if (!user_email || !from_city || !to_city || !seats || !departure_time) {
+//       return res.status(400).json({ success: false, message: 'Missing required fields' });
+//     }
+
+//     // Validate seat availability
+//     const bookedSeatsQuery = `
+//       SELECT seats
+//       FROM bookings
+//       WHERE from_city = $1 AND to_city = $2 AND departure_time = $3 AND status != 'cancelled'
+//     `;
+//     const bookedSeatsValues = [from_city, to_city, departure_time];
+//     const bookedSeatsResult = await pool.query(bookedSeatsQuery, bookedSeatsValues);
+//     const bookedSeats = bookedSeatsResult.rows.flatMap(row => row.seats || []);
+
+//     const requestedSeats = seats;
+//     const alreadyBooked = requestedSeats.filter(seat => bookedSeats.includes(seat));
+//     if (alreadyBooked.length > 0) {
+//       return res.status(400).json({
+//         success: false,
+//         message: `Seats ${alreadyBooked.join(', ')} are already booked`,
+//       });
+//     }
+
+//     const payment_id = `razorpay_payment_${Math.random().toString(36).substring(2, 15)}`;
+//     const query = `
+//       INSERT INTO bookings (payment_id, user_email, from_city, to_city, seats, pickup_drop, pickup_location, drop_location, departure_time, status)
+//       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'confirmed')
+//       RETURNING *
+//     `;
+//     const values = [
+//       payment_id,
+//       user_email,
+//       from_city,
+//       to_city,
+//       seats,
+//       pickup_drop || 'None',
+//       pickup_location || null,
+//       drop_location || null,
+//       departure_time,
+//     ];
+//     const result = await pool.query(query, values);
+//     console.log('Booking created:', result.rows[0]);
+
+//     res.json({ success: true, booking: result.rows[0] });
+//   } catch (error) {
+//     console.error('Error creating booking:', error);
+//     res.status(500).json({ success: false, message: 'Server error', error: error.message });
+//   }
+// });
+
+// New /api/booked-seats endpoint
+// app.post('/api/booked-seats', async (req, res) => {
+//   const { from_city, to_city, departure_time } = req.body;
+
+//   try {
+//     if (!from_city || !to_city || !departure_time) {
+//       return res.status(400).json({ success: false, message: 'Missing required fields' });
+//     }
+
+//     let timeOnly = departure_time;
+//     if (departure_time.includes('T')){
+//       timeOnly = new Date(departure_time).toISOString().split('T')[1].substring(0,8);
+//     }
+
+//     const query = `
+//       SELECT seats
+//       FROM bookings
+//       WHERE from_city = $1 AND to_city = $2 AND to_char(departure_time, 'HH24:MI:SS') = $3 AND status != 'cancelled'
+//     `;
+//     const values = [from_city, to_city, timeOnly];
+//     const result = await pool.query(query, values);
+
+//     const bookedSeats = result.rows.flatMap(row => row.seats || []);
+//     console.log('Fetched booked seats:', bookedSeats)
+//     res.json({ success: true, bookedSeats });
+//   } catch (error) {
+//     console.error('Error fetching booked seats:', error);
+//     res.status(500).json({ success: false, message: 'Server error', error: error.message });
+//   }
+// });
+
 // Fetch Driver Scheduled Trips and Trip History
 app.get("/api/driver/:email", async (req, res) => {
   const { email } = req.params;
 
   try {
-    // Ensure case-insensitive email search
     const driver = await Driver.findOne({ email: { $regex: new RegExp(`^${email}$`, 'i') } })
-      .select("name email city serviceType available currentBookingId mobileNumber vehicleNo passengerInfo scheduledTrips tripHistory")
-      .lean(); // Use .lean() for plain JS object
+      .select("name email city serviceType available currentBookingId mobileNumber vehicleNo passengerInfo scheduledTrips tripHistory averageRating ratingCount")
+      .lean();
 
     if (!driver) {
       console.log("Driver not found for email:", email);
@@ -511,7 +603,6 @@ app.get("/api/driver/:email", async (req, res) => {
       });
     }
 
-    // Log driver data before processing
     console.log("Driver data fetched from MongoDB:", {
       email,
       tripHistoryLength: driver.tripHistory?.length || 0,
@@ -521,7 +612,6 @@ app.get("/api/driver/:email", async (req, res) => {
 
     const scheduledTrips = [];
 
-    // Fetch scheduled trips (currentBookingId is not null)
     if (driver.currentBookingId) {
       const bookingQuery = "SELECT * FROM bookings WHERE payment_id = $1 AND status != $2";
       const bookingValues = [driver.currentBookingId, "completed"];
@@ -538,15 +628,12 @@ app.get("/api/driver/:email", async (req, res) => {
       }
     }
 
-    // Use MongoDB tripHistory directly
     const tripHistory = driver.tripHistory || [];
 
-    // Set cache-control headers to prevent caching
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
 
-    // Log final response data
     console.log("Driver data sent:", {
       email,
       tripHistoryLength: tripHistory.length,
@@ -566,6 +653,8 @@ app.get("/api/driver/:email", async (req, res) => {
         vehicleNo: driver.vehicleNo,
         scheduledTrips,
         tripHistory,
+        averageRating: driver.averageRating || 5,
+        ratingCount: driver.ratingCount || 0,
       },
     });
   } catch (error) {
@@ -751,20 +840,21 @@ app.post("/api/finish-trip", async (req, res) => {
     const requiresDrop = booking.pickup_drop === "Both" || booking.pickup_drop === "Drop";
     console.log("Booking pickup_drop:", booking.pickup_drop, "Requires:", { pickup: requiresPickup, drop: requiresDrop });
 
-    if (serviceType === "Pickup" && booking.pickup_driver_id !== driver._id.toString()) {
+    // Determine the driver's role
+    let driverRole = null;
+    if (booking.pickup_driver_id === driver._id.toString() && (serviceType === "Pickup" || serviceType === "Both")) {
+      driverRole = "Pickup";
+    } else if (booking.drop_driver_id === driver._id.toString() && (serviceType === "Drop" || serviceType === "Both")) {
+      driverRole = "Drop";
+    } else {
       return res.status(400).json({
         success: false,
-        message: "Driver not assigned as pickup driver",
-      });
-    } else if (serviceType === "Drop" && booking.drop_driver_id !== driver._id.toString()) {
-      return res.status(400).json({
-        success: false,
-        message: "Driver not assigned as drop driver",
+        message: `Driver not assigned as ${serviceType} driver or invalid serviceType`,
       });
     }
 
     let updateQuery, updateValues;
-    if (serviceType === "Pickup") {
+    if (driverRole === "Pickup") {
       updateQuery = `
         UPDATE bookings
         SET pickup_driver_id = NULL
@@ -772,7 +862,7 @@ app.post("/api/finish-trip", async (req, res) => {
         RETURNING *
       `;
       updateValues = [bookingId];
-    } else if (serviceType === "Drop") {
+    } else if (driverRole === "Drop") {
       updateQuery = `
         UPDATE bookings
         SET drop_driver_id = NULL
@@ -780,11 +870,6 @@ app.post("/api/finish-trip", async (req, res) => {
         RETURNING *
       `;
       updateValues = [bookingId];
-    } else {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid serviceType",
-      });
     }
 
     const updateResult = await pool.query(updateQuery, updateValues);
@@ -804,7 +889,7 @@ app.post("/api/finish-trip", async (req, res) => {
       passengerEmail: driver.passengerInfo?.email || booking.user_email || "N/A",
       passengerContact: driver.passengerInfo?.contact || booking.customer_contact || "N/A",
       completedAt: new Date(),
-      serviceType: serviceType,
+      serviceType: driverRole, // Use determined role
     };
 
     const driverUpdate = await Driver.findByIdAndUpdate(
@@ -826,22 +911,24 @@ app.post("/api/finish-trip", async (req, res) => {
       addedTrip: tripDetails,
     });
 
+    // Send rating prompt notification
+    const notification = new Notification({
+      recipientEmail: booking.user_email,
+      message: `Trip completed by ${driver.name}. Please rate your experience.`,
+      bookingId,
+      driverId,
+      driverName: driver.name,
+      driverContact: driver.mobileNumber,
+      driverCity: driver.city,
+      action: 'rateDriver',
+    });
+
+    await notification.save();
+    console.log("Rating prompt notification created:", notification);
+
     if (requiresPickup && requiresDrop) {
       if (!updatedBooking.pickup_driver_id && !updatedBooking.drop_driver_id) {
         const statusQuery = `
-            UPDATE bookings
-            SET status = 'completed'
-            WHERE payment_id = $1
-            RETURNING *
-          `;
-        const statusValues = [bookingId];
-        const statusResult = await pool.query(statusQuery, statusValues);
-        console.log("Booking status updated to completed:", statusResult.rows[0]);
-      } else {
-        console.log("Trip still pending: waiting for other driver to finish");
-      }
-    } else {
-      const statusQuery = `
           UPDATE bookings
           SET status = 'completed'
           WHERE payment_id = $1
@@ -850,7 +937,20 @@ app.post("/api/finish-trip", async (req, res) => {
         const statusValues = [bookingId];
         const statusResult = await pool.query(statusQuery, statusValues);
         console.log("Booking status updated to completed:", statusResult.rows[0]);
+      } else {
+        console.log("Trip still pending: waiting for other driver to finish");
       }
+    } else {
+      const statusQuery = `
+        UPDATE bookings
+        SET status = 'completed'
+        WHERE payment_id = $1
+        RETURNING *
+      `;
+      const statusValues = [bookingId];
+      const statusResult = await pool.query(statusQuery, statusValues);
+      console.log("Booking status updated to completed:", statusResult.rows[0]);
+    }
 
     res.json({
       success: true,
@@ -861,6 +961,72 @@ app.post("/api/finish-trip", async (req, res) => {
     res.status(500).json({
       success: false,
       message: "Failed to finish trip",
+      error: error.message,
+    });
+  }
+});
+
+// Submit Rating API
+app.post("/api/ratings/submit", async (req, res) => {
+  const { driverId, passengerId, bookingId, rating } = req.body;
+
+  try {
+    if (!driverId || !passengerId || !bookingId || !rating) {
+      return res.status(400).json({
+        success: false,
+        message: "driverId, passengerId, bookingId, and rating are required",
+      });
+    }
+
+    if (rating < 1 || rating > 5) {
+      return res.status(400).json({
+        success: false,
+        message: "Rating must be between 1 and 5",
+      });
+    }
+
+    // Check if rating already exists for this booking and driver
+    const existingRating = await Rating.findOne({ driverId, bookingId });
+    if (existingRating) {
+      return res.status(400).json({
+        success: false,
+        message: "You have already rated this driver for this trip",
+      });
+    }
+
+    // Save rating
+    const newRating = new Rating({
+      driverId,
+      passengerId,
+      bookingId,
+      rating,
+    });
+    await newRating.save();
+
+    // Update driver's average rating
+    const ratings = await Rating.find({ driverId });
+    const totalRating = ratings.reduce((sum, r) => sum + r.rating, 0);
+    const averageRating = ratings.length ? totalRating / ratings.length : 5;
+    const ratingCount = ratings.length;
+
+    await Driver.findByIdAndUpdate(driverId, {
+      averageRating,
+      ratingCount,
+    });
+
+    console.log("Driver rating updated:", { driverId, averageRating, ratingCount });
+
+    res.json({
+      success: true,
+      message: "Rating submitted successfully",
+      averageRating,
+      ratingCount,
+    });
+  } catch (error) {
+    console.error("❌ Error submitting rating:", error.message, error.stack);
+    res.status(500).json({
+      success: false,
+      message: "Failed to submit rating",
       error: error.message,
     });
   }

@@ -39,6 +39,8 @@ const driverSchema = new mongoose.Schema({
     completedAt: Date,
     serviceType: String,
   }],
+  averageRating: { type: Number, default: 5 }, // Default 5 stars
+  ratingCount: { type: Number, default: 0 }, // Number of ratings received
 });
 
 module.exports = mongoose.model('Driver', driverSchema);
